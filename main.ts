@@ -82,16 +82,6 @@ for (let f = 0; f < 6; f++) {
 }
 const moveInv = (m) => moveFace(m) * 3 + (2 - (m % 3));
 
-// Apply move mv to a mutable state held in flat arrays (used by the search).
-function applyTo(st, mv) {
-  const M = MOVES[mv];
-  const { cp, co, ep, eo } = st;
-  const ncp = new Array(8), nco = new Array(8), nep = new Array(12), neo = new Array(12);
-  for (let i = 0; i < 8; i++) { ncp[i] = cp[M.cp[i]]; nco[i] = (co[M.cp[i]] + M.co[i]) % 3; }
-  for (let i = 0; i < 12; i++) { nep[i] = ep[M.ep[i]]; neo[i] = (eo[M.ep[i]] + M.eo[i]) % 2; }
-  st.cp = ncp; st.co = nco; st.ep = nep; st.eo = neo;
-}
-
 // ---------------------------------------------------------------------------
 // Facelet string -> cubie cube. Facelet order is U(0..8) R(9..17) F(18..26)
 // D(27..35) L(36..44) B(45..53). Each corner/edge lists its U-or-D (for slice
@@ -253,9 +243,6 @@ function sliceRep(s) {
   for (let i = 0; i < 12; i++) ep[i] = v < 4 && pos[v] === i ? 8 + v++ : u++;
   return repCube({ ep });
 }
-function cornerPermRep(c) { return repCube({ cp: permDecode(c, 8) }); }
-function edgePermRep(c) { return repCube({ ep: [...permDecode(c, 8), 8, 9, 10, 11] }); }
-function slicePermRep(c) { return repCube({ ep: [0, 1, 2, 3, 4, 5, 6, 7, ...permDecode(c, 4).map((e) => e + 8)] }); }
 
 function buildMoveTable(size, rep, get) {
   const tab = new Int32Array(size * 18);
@@ -269,9 +256,34 @@ function buildMoveTable(size, rep, get) {
 const twistMove = buildMoveTable(2187, twistRep, getTwist);
 const flipMove = buildMoveTable(2048, flipRep, getFlip);
 const sliceMove = buildMoveTable(495, sliceRep, getSlice);
-const cornerPermMove = buildMoveTable(40320, cornerPermRep, getCornerPerm);
-const edgePermMove = buildMoveTable(40320, edgePermRep, getEdgePerm);
-const slicePermMove = buildMoveTable(24, slicePermRep, getSlicePerm);
+
+// Permutation move tables, built by composing permutations directly (the
+// generic builder above would allocate a cubie per cell). For the edge and
+// slice permutations only the phase-2 move columns are ever read (phase 2
+// never leaves its group), so the other columns are left at 0.
+function buildPermMoveTable(size, n, movePerm, offset) {
+  const tab = new Int32Array(size * 18);
+  const p = new Array(n);
+  const q = new Array(n);
+  for (let v = 0; v < size; v++) {
+    const dec = permDecode(v, n);
+    for (let i = 0; i < n; i++) p[i] = dec[i];
+    for (let m = 0; m < 18; m++) {
+      const mp = movePerm(m);
+      let ok = true;
+      for (let i = 0; i < n; i++) {
+        const from = mp[offset + i] - offset;
+        if (from < 0 || from >= n) { ok = false; break; }
+        q[i] = p[from];
+      }
+      if (ok) tab[v * 18 + m] = permCode(q);
+    }
+  }
+  return tab;
+}
+const cornerPermMove = buildPermMoveTable(40320, 8, (m) => MOVES[m].cp, 0);
+const edgePermMove = buildPermMoveTable(40320, 8, (m) => MOVES[m].ep, 0);
+const slicePermMove = buildPermMoveTable(24, 4, (m) => MOVES[m].ep, 8);
 
 // Moves that keep the cube inside phase 1's target group (the UD-axis
 // two-phase split): U and D turns of any size, and half turns of R, F, L, B.
@@ -285,23 +297,29 @@ const P2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16];
 // ---------------------------------------------------------------------------
 function bfsPair(sizeA, sizeB, tabA, tabB, startA, startB, moves) {
   const dist = new Int8Array(sizeA * sizeB).fill(-1);
-  const queue = new Int32Array(sizeA * sizeB);
+  const queueA = new Int32Array(sizeA * sizeB);
+  const queueB = new Int32Array(sizeA * sizeB);
   let head = 0, tail = 0;
-  const start = startA * sizeB + startB;
-  dist[start] = 0;
-  queue[tail++] = start;
+  dist[startA * sizeB + startB] = 0;
+  queueA[tail] = startA;
+  queueB[tail] = startB;
+  tail++;
   while (head < tail) {
-    const cur = queue[head++];
-    const a = (cur / sizeB) | 0;
-    const b = cur - a * sizeB;
-    const d = dist[cur] + 1;
+    const a = queueA[head];
+    const b = queueB[head];
+    head++;
+    const d = dist[a * sizeB + b] + 1;
     const aBase = a * 18, bBase = b * 18;
     for (let i = 0; i < moves.length; i++) {
       const m = moves[i];
-      const nxt = tabA[aBase + m] * sizeB + tabB[bBase + m];
+      const na = tabA[aBase + m];
+      const nb = tabB[bBase + m];
+      const nxt = na * sizeB + nb;
       if (dist[nxt] === -1) {
         dist[nxt] = d;
-        queue[tail++] = nxt;
+        queueA[tail] = na;
+        queueB[tail] = nb;
+        tail++;
       }
     }
   }
@@ -337,16 +355,26 @@ let aborted = false;
 
 // Phase 2: shortest in-group solution for (cpP, epP, spP) with length <=
 // limit, or null. Results are optimal for their state, so they are cached.
+// Each attempt is capped in nodes: a completion that exists is almost always
+// found quickly, while proving that none exists within a tight limit is the
+// expensive case — the cap trades a rare missed improvement for a bounded
+// worst case. A capped attempt is not cached (its answer is unknown).
 const p2cache = new Map();
+const PHASE2_ATTEMPT_CAP = 40000;
+let attemptLimit = 0;
+let attemptAborted = false;
 function phase2Search(cpP, epP, spP, limit) {
   const key = (cpP * 40320 + epP) * 24 + spP;
   const hit = p2cache.get(key);
   if (hit !== undefined) return hit.length <= limit ? hit : null;
+  attemptLimit = nodes + PHASE2_ATTEMPT_CAP;
+  attemptAborted = false;
   const path = [];
   const dfs = (cp, ep, sp, depth, bound, prevFace, prevPrevFace) => {
-    if (aborted) return false;
+    if (aborted || attemptAborted) return false;
     nodes++;
     if (nodes > nodeLimit) { aborted = true; return false; }
+    if (nodes > attemptLimit) { attemptAborted = true; return false; }
     if (cp === 0 && ep === 0 && sp === 0) return true;
     const h = hPhase2(cp, ep, sp);
     if (depth + h > bound) return false;
@@ -361,7 +389,7 @@ function phase2Search(cpP, epP, spP, limit) {
               slicePermMove[sp * 18 + m], depth + 1, bound, f, prevFace))
         return true;
       path.pop();
-      if (aborted) return false;
+      if (aborted || attemptAborted) return false;
     }
     return false;
   };
@@ -373,22 +401,19 @@ function phase2Search(cpP, epP, spP, limit) {
       if (p2cache.size < 400000) p2cache.set(key, sol);
       return sol;
     }
-    if (aborted) return null;
+    if (aborted || attemptAborted) return null;
   }
   return null;
 }
 
-// Phase 1 + driver. `st` is the working cubie state along the phase-1 path;
-// coordinates (tw, fl, sl) travel with it through the move tables.
+// Phase 1 + driver. Phase 1 runs purely on coordinates (tw, fl, sl); the
+// cubie state is only reconstructed by replaying the path when a G1 node is
+// reached, which keeps the hot loop free of state copying.
 function solveTwoPhase(cubie, budget, maxTotal) {
   nodes = 0;
   nodeLimit = budget;
   aborted = false;
   p2cache.clear();
-  const st = {
-    cp: cubie.cp.slice(), co: cubie.co.slice(),
-    ep: cubie.ep.slice(), eo: cubie.eo.slice(),
-  };
   const tw0 = getTwist(cubie), fl0 = getFlip(cubie), sl0 = getSlice(cubie);
   let best = null;
   let bestLen = maxTotal + 1; // solutions must be strictly shorter than this
@@ -400,6 +425,8 @@ function solveTwoPhase(cubie, budget, maxTotal) {
     if (nodes > nodeLimit) { aborted = true; return; }
     if (depth === d1) {
       if (tw === 0 && fl === 0 && sl === SLICE_SOLVED) {
+        let st = cubie;
+        for (const m of path) st = compose(st, MOVES[m]);
         const cpP = getCornerPerm(st), epP = getEdgePerm(st), spP = getSlicePerm(st);
         if (d1 + hPhase2(cpP, epP, spP) < bestLen) {
           const sol2 = phase2Search(cpP, epP, spP, bestLen - d1 - 1);
@@ -417,12 +444,10 @@ function solveTwoPhase(cubie, budget, maxTotal) {
       if (f === prevFace) continue;
       if (prevFace >= 0 && moveAxis(m) === (prevFace % 3) && f < prevFace) continue;
       if (f === prevPrevFace && prevFace >= 0 && moveAxis(m) === (prevFace % 3)) continue;
-      applyTo(st, m);
       path.push(m);
       dfs1(twistMove[tw * 18 + m], flipMove[fl * 18 + m], sliceMove[sl * 18 + m],
            depth + 1, d1, f, prevFace);
       path.pop();
-      applyTo(st, moveInv(m));
       if (aborted) return;
     }
   };
@@ -441,14 +466,19 @@ function solveCube(cubie, budget) {
   if (getTwist(cubie) === 0 && getFlip(cubie) === 0 && getSlice(cubie) === SLICE_SOLVED &&
       getCornerPerm(cubie) === 0 && getEdgePerm(cubie) === 0 && getSlicePerm(cubie) === 0)
     return [];
-  let best = solveTwoPhase(cubie, (budget / 2) | 0, 22);
-  const inv = invertCube(cubie);
-  const bestInv = solveTwoPhase(inv, (budget / 2) | 0, best ? best.length - 1 : 22);
-  if (bestInv) {
-    const back = bestInv.slice().reverse().map(moveInv);
-    if (!best || back.length < best.length) best = back;
+  // The cube itself gets the larger share; the inverse cube only has to beat
+  // the incumbent, so it runs with a tighter length cap and a smaller budget,
+  // and is skipped entirely once the incumbent is already short.
+  let best = solveTwoPhase(cubie, ((budget * 3) / 5) | 0, 22);
+  if (!best || best.length > 19) {
+    const inv = invertCube(cubie);
+    const bestInv = solveTwoPhase(inv, ((budget * 2) / 5) | 0, best ? best.length - 1 : 22);
+    if (bestInv) {
+      const back = bestInv.slice().reverse().map(moveInv);
+      if (!best || back.length < best.length) best = back;
+    }
   }
-  if (!best) best = solveTwoPhase(cubie, budget * 4, 24);
+  if (!best) best = solveTwoPhase(cubie, budget, 24);
   return best ?? [];
 }
 
@@ -457,7 +487,7 @@ function solveCube(cubie, budget) {
 // ---------------------------------------------------------------------------
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const NODE_BUDGET_PER_CUBE = 6000000;
+const NODE_BUDGET_PER_CUBE = 4000000;
 for (const id of readdirSync(INPUT_DIR).sort()) {
   const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
   const cubie = facelets.length === 54 ? fromFacelets(facelets) : null;
