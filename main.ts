@@ -55,7 +55,7 @@ const QUARTER = [
   { // B
     cp: [0, 1, 3, 7, 4, 5, 2, 6], co: [0, 0, 1, 2, 0, 0, 2, 1],
     ep: [0, 1, 2, 11, 4, 5, 6, 10, 8, 9, 3, 7],
-    eo: [0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0],
+    eo: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1],
   },
 ];
 
@@ -102,8 +102,8 @@ const CORNER_FACELET = [
   [29, 26, 15], [27, 44, 24], [33, 53, 42], [35, 17, 51],
 ];
 const EDGE_FACELET = [
-  [5, 10], [7, 19], [3, 37], [1, 46], [32, 16], [34, 25],
-  [30, 43], [28, 52], [23, 12], [21, 41], [50, 39], [48, 14],
+  [5, 10], [7, 19], [3, 37], [1, 46], [32, 16], [28, 25],
+  [30, 43], [34, 52], [23, 12], [21, 41], [50, 39], [48, 14],
 ];
 const CORNER_COLORS = [
   ['U', 'R', 'F'], ['U', 'F', 'L'], ['U', 'L', 'B'], ['U', 'B', 'R'],
@@ -159,7 +159,7 @@ function invertCube(c) {
 // 8 U/D edges in position order. slicePerm: Lehmer code of the slice edges
 // inside the slice positions.
 // ---------------------------------------------------------------------------
-const FACT = [1, 1, 2, 6, 24, 120, 720, 5040];
+const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800, 479001600];
 const Cnk = (n, k) => (k < 0 || n < k ? 0 : FACT[n] / (FACT[k] * FACT[n - k]));
 
 function getTwist(c) {
@@ -354,8 +354,8 @@ function phase2Search(cpP, epP, spP, limit) {
       const m = P2_MOVES[i];
       const f = moveFace(m);
       if (f === prevFace) continue;
-      if (prevFace >= 0 && moveAxis(m) === moveAxis(prevFace) && f < prevFace) continue;
-      if (f === prevPrevFace && prevFace >= 0 && moveAxis(m) === moveAxis(prevFace)) continue;
+      if (prevFace >= 0 && moveAxis(m) === (prevFace % 3) && f < prevFace) continue;
+      if (f === prevPrevFace && prevFace >= 0 && moveAxis(m) === (prevFace % 3)) continue;
       path.push(m);
       if (dfs(cornerPermMove[cp * 18 + m], edgePermMove[ep * 18 + m],
               slicePermMove[sp * 18 + m], depth + 1, bound, f, prevFace))
@@ -415,8 +415,8 @@ function solveTwoPhase(cubie, budget, maxTotal) {
     for (let m = 0; m < 18; m++) {
       const f = moveFace(m);
       if (f === prevFace) continue;
-      if (prevFace >= 0 && moveAxis(m) === moveAxis(prevFace) && f < prevFace) continue;
-      if (f === prevPrevFace && prevFace >= 0 && moveAxis(m) === moveAxis(prevFace)) continue;
+      if (prevFace >= 0 && moveAxis(m) === (prevFace % 3) && f < prevFace) continue;
+      if (f === prevPrevFace && prevFace >= 0 && moveAxis(m) === (prevFace % 3)) continue;
       applyTo(st, m);
       path.push(m);
       dfs1(twistMove[tw * 18 + m], flipMove[fl * 18 + m], sliceMove[sl * 18 + m],
